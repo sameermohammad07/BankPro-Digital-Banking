@@ -1,0 +1,1200 @@
+import csv
+import os
+import secrets
+from io import BytesIO
+from datetime import timedelta
+from decimal import Decimal, InvalidOperation
+from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password
+from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.tokens import PasswordResetTokenGenerator
+from django.db import transaction
+from django.db.models import Sum, Q, Count
+from django.http import HttpResponse
+from django.core.mail import send_mail
+from django.utils import timezone
+from django.utils.http import urlsafe_base64_decode
+from rest_framework import generics, status, viewsets, filters, serializers
+from rest_framework.decorators import action
+from rest_framework.permissions import AllowAny, IsAuthenticated, IsAdminUser
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework_simplejwt.views import TokenObtainPairView
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
+from .models import (
+    CustomerProfile,
+    EmailVerification,
+    BankAccount,
+    Beneficiary,
+    Transaction,
+    TransactionLedger,
+    BillPayment,
+    LoanApplication,
+    DepositProduct,
+    BankCard,
+    Notification,
+    AuditLog,
+)
+from .serializers import (
+    RegisterSerializer,
+    ProfileSerializer,
+    AccountSerializer,
+    BeneficiarySerializer,
+    TransactionSerializer,
+    BillPaymentSerializer,
+    LoanSerializer,
+    DepositSerializer,
+    CardSerializer,
+    NotificationSerializer,
+)
+
+User = get_user_model()
+
+
+def notify(user, title, message, category="account"):
+    Notification.objects.create(
+        owner=user, title=title, message=message, category=category
+    )
+
+
+def record_failed_transaction(
+    request,
+    kind,
+    amount,
+    sender=None,
+    receiver=None,
+    key=None,
+    reason="Transaction failed",
+):
+    tx = Transaction.objects.create(
+        sender=sender,
+        receiver=receiver,
+        initiated_by=request.user,
+        kind=kind,
+        amount=amount,
+        status="failed",
+        description=reason,
+        idempotency_key=key,
+    )
+    notify(
+        request.user,
+        "Transaction not completed",
+        f"{reason}. Ref {tx.reference}.",
+        "transaction",
+    )
+    audit(request, "transaction.failed", tx, {"reason": reason})
+    return tx
+
+
+def audit(request, action, obj=None, detail=None):
+    AuditLog.objects.create(
+        actor=request.user if request.user.is_authenticated else None,
+        action=action,
+        object_type=obj.__class__.__name__ if obj else "",
+        object_id=str(obj.pk) if obj else "",
+        detail=detail or {},
+        ip_address=request.META.get("REMOTE_ADDR"),
+    )
+
+
+class AuthThrottle(AnonRateThrottle):
+    scope = "auth"
+
+
+class SensitiveThrottle(UserRateThrottle):
+    scope = "sensitive"
+
+
+class LoginView(TokenObtainPairView):
+    throttle_classes = [AuthThrottle]
+
+
+class RegisterView(generics.CreateAPIView):
+    queryset = User.objects.all()
+    serializer_class = RegisterSerializer
+    permission_classes = [AllowAny]
+    throttle_classes = [AuthThrottle]
+
+    def create(self, request, *args, **kwargs):
+        response = super().create(request, *args, **kwargs)
+        user = User.objects.get(email=response.data["email"])
+        token = secrets.token_urlsafe(32)
+        EmailVerification.objects.update_or_create(
+            owner=user,
+            defaults={
+                "token": token,
+                "expires_at": timezone.now() + timedelta(hours=24),
+            },
+        )
+        send_mail(
+            "Verify your BankPro demo email",
+            f"Your demo verification code is {token}. Submit it in the BankPro email verification screen.",
+            None,
+            [user.email],
+            fail_silently=True,
+        )
+        response.data = {
+            "message": "Demo profile created. A verification code has been sent using the configured email backend.",
+            "email": user.email,
+        }
+        return response
+
+
+class SendVerificationView(APIView):
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [AuthThrottle]
+
+    def post(self, request):
+        if request.user.profile.email_verified:
+            return Response({"detail": "Email is already verified."})
+        token = secrets.token_urlsafe(32)
+        EmailVerification.objects.update_or_create(
+            owner=request.user,
+            defaults={
+                "token": token,
+                "expires_at": timezone.now() + timedelta(hours=24),
+            },
+        )
+        send_mail(
+            "Verify your BankPro demo email",
+            f"Your demo verification code is {token}.",
+            None,
+            [request.user.email],
+            fail_silently=True,
+        )
+        return Response(
+            {
+                "detail": "If email delivery is configured, a verification code has been sent."
+            }
+        )
+
+
+class VerifyEmailView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [AuthThrottle]
+
+    def post(self, request):
+        token = str(request.data.get("token", ""))
+        try:
+            record = EmailVerification.objects.select_related("owner__profile").get(
+                token=token, expires_at__gt=timezone.now()
+            )
+        except EmailVerification.DoesNotExist:
+            return Response(
+                {"detail": "Verification code is invalid or expired."}, status=400
+            )
+        record.owner.profile.email_verified = True
+        record.owner.profile.save(update_fields=["email_verified"])
+        record.delete()
+        return Response({"detail": "Demo email verified."})
+
+
+class ForgotPasswordView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [AuthThrottle]
+
+    def post(self, request):
+        email = str(request.data.get("email", "")).strip().lower()
+        user = User.objects.filter(email=email, is_active=True).first()
+        if user:
+            from django.utils.http import urlsafe_base64_encode
+            from django.utils.encoding import force_bytes
+
+            uid = urlsafe_base64_encode(force_bytes(user.pk))
+            token = PasswordResetTokenGenerator().make_token(user)
+            send_mail(
+                "Reset your BankPro demo password",
+                f"Reset link: http://localhost:5173/reset-password/{uid}/{token}",
+                None,
+                [email],
+                fail_silently=True,
+            )
+        return Response(
+            {
+                "detail": "If an active account matches that address, a reset link has been sent using the configured email backend."
+            }
+        )
+
+
+class ResetPasswordView(APIView):
+    permission_classes = [AllowAny]
+    throttle_classes = [AuthThrottle]
+
+    def post(self, request):
+        try:
+            uid = urlsafe_base64_decode(request.data.get("uid", "")).decode()
+            user = User.objects.get(pk=uid, is_active=True)
+        except Exception:
+            return Response({"detail": "Reset link is invalid or expired."}, status=400)
+        if not PasswordResetTokenGenerator().check_token(
+            user, request.data.get("token", "")
+        ):
+            return Response({"detail": "Reset link is invalid or expired."}, status=400)
+        password = str(request.data.get("password", ""))
+        try:
+            validate_password(password, user)
+        except Exception as exc:
+            return Response({"password": list(exc.messages)}, status=400)
+        user.set_password(password)
+        user.save(update_fields=["password"])
+        return Response(
+            {"detail": "Password reset complete. Sign in with your new password."}
+        )
+
+
+class ChangePasswordView(APIView):
+    throttle_classes = [SensitiveThrottle]
+
+    def post(self, request):
+        if not request.user.check_password(
+            str(request.data.get("current_password", ""))
+        ):
+            return Response({"detail": "Current password is incorrect."}, status=400)
+        password = str(request.data.get("new_password", ""))
+        try:
+            validate_password(password, request.user)
+        except Exception as exc:
+            return Response({"new_password": list(exc.messages)}, status=400)
+        request.user.set_password(password)
+        request.user.save(update_fields=["password"])
+        return Response(
+            {"detail": "Password changed. Sign in again with the new password."}
+        )
+
+
+class ChangePinView(APIView):
+    throttle_classes = [SensitiveThrottle]
+
+    def post(self, request):
+        profile = request.user.profile
+        if not check_password(
+            str(request.data.get("current_pin", "")), profile.transaction_pin
+        ):
+            return Response(
+                {"detail": "Current transaction PIN is incorrect."}, status=400
+            )
+        pin = str(request.data.get("new_pin", ""))
+        if not pin.isdigit() or len(pin) not in (4, 5, 6):
+            return Response(
+                {"detail": "Choose a new 4–6 digit numeric PIN."}, status=400
+            )
+        profile.set_pin(pin)
+        profile.save(update_fields=["transaction_pin"])
+        audit(request, "customer.pin_changed", profile)
+        return Response({"detail": "Transaction PIN updated."})
+
+
+class LogoutView(APIView):
+    def post(self, request):
+        try:
+            RefreshToken(request.data["refresh"]).blacklist()
+        except Exception:
+            return Response(
+                {"detail": "Refresh session is invalid or expired."}, status=400
+            )
+        return Response(status=205)
+
+
+class MeView(APIView):
+    def get(self, request):
+        profile, _ = CustomerProfile.objects.get_or_create(user=request.user)
+        return Response(
+            {
+                "id": request.user.id,
+                "email": request.user.email,
+                "name": request.user.get_full_name(),
+                "is_staff": request.user.is_staff,
+                "email_verified": profile.email_verified,
+                "profile_complete": bool(profile.phone),
+            }
+        )
+
+
+class ProfileView(generics.RetrieveUpdateAPIView):
+    serializer_class = ProfileSerializer
+
+    # scoped to the authenticated user
+    def get_object(self):
+        CustomerProfile.objects.get_or_create(user=self.request.user)
+        return self.request.user
+
+
+class AccountViewSet(viewsets.ModelViewSet):
+    serializer_class = AccountSerializer
+
+    def get_queryset(self):
+        return BankAccount.objects.filter(owner=self.request.user).order_by(
+            "created_at"
+        )
+
+    def perform_create(self, serializer):
+        if self.get_queryset().count() >= 5:
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError("Demo account limit is five accounts per customer.")
+        serializer.save(owner=self.request.user)
+        audit(self.request, "account.opened", serializer.instance)
+
+    def destroy(self, request, *args, **kwargs):
+        account = self.get_object()
+        if account.balance != 0:
+            return Response(
+                {
+                    "detail": "Transfer or withdraw the available balance before requesting closure."
+                },
+                status=400,
+            )
+        account.status = "closed"
+        account.save(update_fields=["status"])
+        audit(request, "account.closed", account)
+        return Response(status=204)
+
+    @action(detail=True, methods=["get"])
+    def statement(self, request, pk=None):
+        account = self.get_object()
+        rows = (
+            TransactionLedger.objects.filter(account=account)
+            .select_related("transaction")
+            .order_by("-created_at")[:500]
+        )
+        return Response(
+            [
+                {
+                    "reference": x.transaction.reference,
+                    "date": x.created_at,
+                    "direction": x.direction,
+                    "amount": x.amount,
+                    "balance_after": x.balance_after,
+                    "description": x.transaction.description,
+                }
+                for x in rows
+            ]
+        )
+
+
+class BeneficiaryViewSet(viewsets.ModelViewSet):
+    serializer_class = BeneficiarySerializer
+
+    def get_queryset(self):
+        return Beneficiary.objects.filter(owner=self.request.user).select_related(
+            "account", "account__owner"
+        )
+
+    def perform_create(self, serializer):
+        serializer.save(owner=self.request.user)
+
+
+class TransactionViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = TransactionSerializer
+
+    def get_queryset(self):
+        qs = (
+            Transaction.objects.filter(
+                Q(sender__owner=self.request.user)
+                | Q(receiver__owner=self.request.user)
+            )
+            .select_related("sender", "receiver")
+            .distinct()
+        )
+        p = self.request.query_params
+        if p.get("type"):
+            qs = qs.filter(kind=p["type"])
+        if p.get("status"):
+            qs = qs.filter(status=p["status"])
+        if p.get("from"):
+            qs = qs.filter(created_at__date__gte=p["from"])
+        if p.get("to"):
+            qs = qs.filter(created_at__date__lte=p["to"])
+        if p.get("min_amount"):
+            try:
+                qs = qs.filter(amount__gte=Decimal(p["min_amount"]))
+            except InvalidOperation:
+                return qs.none()
+        if p.get("max_amount"):
+            try:
+                qs = qs.filter(amount__lte=Decimal(p["max_amount"]))
+            except InvalidOperation:
+                return qs.none()
+        if p.get("search"):
+            qs = qs.filter(
+                Q(reference__icontains=p["search"])
+                | Q(description__icontains=p["search"])
+            )
+        if p.get("ordering") in ["amount", "-amount", "created_at", "-created_at"]:
+            qs = qs.order_by(p["ordering"])
+        return qs
+
+
+class TransferView(APIView):
+    throttle_classes = [SensitiveThrottle]
+    """Atomic demo transfer, usable only between active owned/beneficiary accounts."""
+
+    @transaction.atomic
+    def post(self, request):
+        data = request.data
+        try:
+            key = serializers.UUIDField().run_validation(data.get("idempotency_key"))
+        except serializers.ValidationError:
+            return Response(
+                {
+                    "detail": "A valid idempotency key is required to prevent duplicate transfers."
+                },
+                status=400,
+            )
+        existing = Transaction.objects.filter(
+            idempotency_key=key, initiated_by=request.user
+        ).first()
+        if existing:
+            return Response(
+                TransactionSerializer(existing, context={"request": request}).data,
+                status=200,
+            )
+        try:
+            amount = Decimal(str(data.get("amount", "")))
+        except InvalidOperation:
+            return Response({"detail": "Enter a valid amount."}, status=400)
+        if (
+            not amount.is_finite()
+            or amount <= 0
+            or amount.quantize(Decimal("0.01")) != amount
+        ):
+            return Response(
+                {
+                    "detail": "Amount must be positive and have at most two decimal places."
+                },
+                status=400,
+            )
+        method = str(data.get("method", "IMPS")).upper()
+        if method not in {"IMPS", "NEFT", "RTGS"}:
+            return Response({"detail": "Choose IMPS, NEFT, or RTGS."}, status=400)
+        try:
+            sender = BankAccount.objects.select_for_update().get(
+                id=data.get("from_account_id"), owner=request.user, status="active"
+            )
+        except BankAccount.DoesNotExist:
+            return Response(
+                {"detail": "Choose one of your active accounts."}, status=400
+            )
+        pin = data.get("transaction_pin", "")
+        if not check_password(str(pin), request.user.profile.transaction_pin):
+            return Response({"detail": "Transaction PIN is incorrect."}, status=403)
+        target_id = data.get("to_account_id")
+        beneficiary_id = data.get("beneficiary_id")
+        target_number = data.get("account_number")
+        try:
+            if beneficiary_id:
+                receiver = (
+                    Beneficiary.objects.select_related("account")
+                    .get(
+                        id=beneficiary_id, owner=request.user, account__status="active"
+                    )
+                    .account
+                )
+            elif target_id:
+                receiver = BankAccount.objects.get(
+                    id=target_id, owner=request.user, status="active"
+                )
+            else:
+                receiver = BankAccount.objects.get(
+                    account_number=target_number, status="active"
+                )
+        except (BankAccount.DoesNotExist, Beneficiary.DoesNotExist):
+            return Response(
+                {
+                    "detail": "The destination account or saved beneficiary was not found."
+                },
+                status=400,
+            )
+        if receiver.id == sender.id:
+            return Response(
+                {"detail": "Source and destination accounts must differ."}, status=400
+            )
+        if (
+            receiver.owner_id != request.user.id
+            and not Beneficiary.objects.filter(
+                owner=request.user, account=receiver
+            ).exists()
+        ):
+            return Response(
+                {"detail": "Add this customer as a beneficiary before transferring."},
+                status=403,
+            )
+        if amount > Decimal(os.getenv("TRANSFER_LIMIT", "100000.00")):
+            tx = record_failed_transaction(
+                request,
+                "transfer",
+                amount,
+                sender=sender,
+                key=key,
+                reason="Configured demo transfer limit exceeded",
+            )
+            return Response(
+                {
+                    "detail": "This exceeds the configured demo transfer limit.",
+                    "reference": tx.reference,
+                },
+                status=400,
+            )
+        if sender.balance < amount:
+            tx = record_failed_transaction(
+                request,
+                "transfer",
+                amount,
+                sender=sender,
+                key=key,
+                reason="Insufficient available balance",
+            )
+            return Response(
+                {
+                    "detail": "Insufficient available balance.",
+                    "reference": tx.reference,
+                },
+                status=400,
+            )
+        if sender.balance - amount < sender.minimum_balance:
+            tx = record_failed_transaction(
+                request,
+                "transfer",
+                amount,
+                sender=sender,
+                key=key,
+                reason="Minimum balance requirement would be breached",
+            )
+            return Response(
+                {
+                    "detail": "This transfer would take the account below its minimum balance.",
+                    "reference": tx.reference,
+                },
+                status=400,
+            )
+        sender.balance -= amount
+        receiver.balance += amount
+        sender.save(update_fields=["balance"])
+        receiver.save(update_fields=["balance"])
+        try:
+            tx = Transaction.objects.create(
+                sender=sender,
+                receiver=receiver,
+                initiated_by=request.user,
+                kind="transfer",
+                amount=amount,
+                description=str(data.get("remarks", "Money transfer"))[:180],
+                idempotency_key=key,
+                channel=method,
+            )
+        except Exception:
+            raise
+        TransactionLedger.objects.bulk_create(
+            [
+                TransactionLedger(
+                    transaction=tx,
+                    account=sender,
+                    direction="debit",
+                    amount=amount,
+                    balance_after=sender.balance,
+                ),
+                TransactionLedger(
+                    transaction=tx,
+                    account=receiver,
+                    direction="credit",
+                    amount=amount,
+                    balance_after=receiver.balance,
+                ),
+            ]
+        )
+        notify(
+            request.user,
+            "Transfer complete",
+            f"₹{amount:,.2f} sent. Ref {tx.reference}.",
+            "transaction",
+        )
+        notify(
+            receiver.owner,
+            "Money received",
+            f"₹{amount:,.2f} received. Ref {tx.reference}.",
+            "transaction",
+        )
+        audit(
+            request,
+            "transfer.completed",
+            tx,
+            {"amount": str(amount), "channel": tx.channel},
+        )
+        return Response(
+            TransactionSerializer(tx, context={"request": request}).data, status=201
+        )
+
+
+class CashActionView(APIView):
+    throttle_classes = [SensitiveThrottle]
+
+    @transaction.atomic
+    def post(self, request):
+        data = request.data
+        kind = data.get("kind")
+        account_id = data.get("account_id")
+        if kind not in ["deposit", "withdrawal"]:
+            return Response({"detail": "Use deposit or withdrawal."}, status=400)
+        try:
+            key = serializers.UUIDField().run_validation(data.get("idempotency_key"))
+        except serializers.ValidationError:
+            return Response(
+                {
+                    "detail": "A valid idempotency key is required to prevent duplicate cash actions."
+                },
+                status=400,
+            )
+        existing = Transaction.objects.filter(
+            idempotency_key=key, initiated_by=request.user
+        ).first()
+        if existing:
+            return Response(
+                TransactionSerializer(existing, context={"request": request}).data,
+                status=200,
+            )
+        try:
+            amount = Decimal(str(data.get("amount", "")))
+        except InvalidOperation:
+            return Response({"detail": "Enter a valid amount."}, status=400)
+        if (
+            not amount.is_finite()
+            or amount <= 0
+            or amount.quantize(Decimal("0.01")) != amount
+        ):
+            return Response(
+                {"detail": "Amount must be positive and use at most two decimals."},
+                status=400,
+            )
+        try:
+            account = BankAccount.objects.select_for_update().get(
+                id=account_id, owner=request.user, status="active"
+            )
+        except BankAccount.DoesNotExist:
+            return Response(
+                {"detail": "Choose one of your active accounts."}, status=400
+            )
+        if not check_password(
+            str(data.get("transaction_pin", "")), request.user.profile.transaction_pin
+        ):
+            return Response({"detail": "Transaction PIN is incorrect."}, status=403)
+        if kind == "withdrawal" and account.balance < amount:
+            tx = record_failed_transaction(
+                request,
+                kind,
+                amount,
+                sender=account,
+                key=key,
+                reason="Insufficient available balance",
+            )
+            return Response(
+                {
+                    "detail": "Insufficient available balance.",
+                    "reference": tx.reference,
+                },
+                status=400,
+            )
+        if kind == "withdrawal" and account.balance - amount < account.minimum_balance:
+            tx = record_failed_transaction(
+                request,
+                kind,
+                amount,
+                sender=account,
+                key=key,
+                reason="Minimum balance requirement would be breached",
+            )
+            return Response(
+                {
+                    "detail": "This withdrawal would take the account below its minimum balance.",
+                    "reference": tx.reference,
+                },
+                status=400,
+            )
+        account.balance += amount if kind == "deposit" else -amount
+        account.save(update_fields=["balance"])
+        tx = Transaction.objects.create(
+            sender=account if kind == "withdrawal" else None,
+            receiver=account if kind == "deposit" else None,
+            initiated_by=request.user,
+            kind=kind,
+            amount=amount,
+            idempotency_key=key,
+            description=f"Simulated {data.get('channel','cash')} {kind}",
+        )
+        TransactionLedger.objects.create(
+            transaction=tx,
+            account=account,
+            direction="credit" if kind == "deposit" else "debit",
+            amount=amount,
+            balance_after=account.balance,
+        )
+        notify(
+            request.user,
+            f"{kind.title()} complete",
+            f"₹{amount:,.2f} {kind} recorded. Ref {tx.reference}.",
+            "transaction",
+        )
+        audit(request, f"{kind}.completed", tx)
+        return Response(
+            TransactionSerializer(tx, context={"request": request}).data, status=201
+        )
+
+
+class BillPaymentViewSet(viewsets.ModelViewSet):
+    serializer_class = BillPaymentSerializer
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        return BillPayment.objects.filter(owner=self.request.user).select_related(
+            "transaction"
+        )
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        request = self.request
+        data = serializer.validated_data
+        account_id = data.pop("account_id")
+        amount = data.pop("amount")
+        try:
+            account = BankAccount.objects.select_for_update().get(
+                id=account_id, owner=request.user, status="active"
+            )
+        except BankAccount.DoesNotExist:
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError({"account_id": "Choose one of your active accounts."})
+        scheduled = data.get("scheduled_for")
+        is_future = bool(scheduled and scheduled > timezone.localdate())
+        if not is_future and account.balance < amount:
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError({"amount": "Insufficient available balance."})
+        if not is_future and account.balance - amount < account.minimum_balance:
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError(
+                {
+                    "amount": "This bill payment would take the account below its minimum balance."
+                }
+            )
+        if not is_future:
+            account.balance -= amount
+            account.save(update_fields=["balance"])
+        tx = Transaction.objects.create(
+            sender=account,
+            initiated_by=request.user,
+            kind="bill_payment",
+            amount=amount,
+            status="pending" if is_future else "completed",
+            description=f"{data['category'].title()} bill payment"
+            + (" (scheduled demo)" if is_future else ""),
+        )
+        if not is_future:
+            TransactionLedger.objects.create(
+                transaction=tx,
+                account=account,
+                direction="debit",
+                amount=amount,
+                balance_after=account.balance,
+            )
+        bill = serializer.save(owner=request.user, transaction=tx)
+        notify(
+            request.user,
+            "Bill payment scheduled" if is_future else "Bill paid",
+            f"Your {bill.category} payment of ₹{amount:,.2f} is {('scheduled' if is_future else 'complete')}.",
+            "bill",
+        )
+        audit(request, "bill.scheduled" if is_future else "bill.paid", bill)
+
+    @action(detail=True, methods=["post"])
+    def cancel(self, request, pk=None):
+        bill = self.get_object()
+        if bill.transaction.status != "pending":
+            return Response(
+                {"detail": "Only a scheduled pending payment can be cancelled."},
+                status=400,
+            )
+        bill.transaction.status = "failed"
+        bill.transaction.description += " · Cancelled by customer"
+        bill.transaction.save(update_fields=["status", "description"])
+        audit(request, "bill.schedule_cancelled", bill)
+        return Response(self.get_serializer(bill).data)
+
+
+class LoanViewSet(viewsets.ModelViewSet):
+    serializer_class = LoanSerializer
+    http_method_names = ["get", "post", "head", "options"]
+
+    def get_queryset(self):
+        return LoanApplication.objects.filter(owner=self.request.user)
+
+    def perform_create(self, serializer):
+        serializer.save(owner=self.request.user)
+        audit(self.request, "loan.applied", serializer.instance)
+
+
+class DepositViewSet(viewsets.ModelViewSet):
+    serializer_class = DepositSerializer
+    http_method_names = ["get", "post", "delete", "head", "options"]
+
+    def get_queryset(self):
+        return DepositProduct.objects.filter(owner=self.request.user).select_related(
+            "source_account"
+        )
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        data = serializer.validated_data
+        account_id = data.pop("account_id")
+        try:
+            account = BankAccount.objects.select_for_update().get(
+                id=account_id, owner=self.request.user, status="active"
+            )
+        except BankAccount.DoesNotExist:
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError({"account_id": "Choose one of your active accounts."})
+        amount = data["principal"]
+        if account.balance < amount:
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError({"principal": "Insufficient available balance."})
+        if account.balance - amount < account.minimum_balance:
+            from rest_framework.exceptions import ValidationError
+
+            raise ValidationError(
+                {
+                    "principal": "This deposit would take the account below its minimum balance."
+                }
+            )
+        account.balance -= amount
+        account.save(update_fields=["balance"])
+        months = data["tenure_months"]
+        due = timezone.localdate() + timedelta(days=30 * months)
+        product = serializer.save(
+            owner=self.request.user, source_account=account, maturity_date=due
+        )
+        tx = Transaction.objects.create(
+            sender=account,
+            initiated_by=self.request.user,
+            kind="withdrawal",
+            amount=amount,
+            description=f"{product.product_type.title()} opened",
+        )
+        TransactionLedger.objects.create(
+            transaction=tx,
+            account=account,
+            direction="debit",
+            amount=amount,
+            balance_after=account.balance,
+        )
+        notify(
+            self.request.user,
+            "Deposit opened",
+            f"Your {product.get_product_type_display()} has been opened.",
+            "deposit",
+        )
+        audit(self.request, "deposit.opened", product)
+
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        product = self.get_object()
+        if product.status != "active":
+            return Response(
+                {"detail": "This deposit has already been closed."}, status=400
+            )
+        account = BankAccount.objects.select_for_update().get(
+            pk=product.source_account_id
+        )
+        account.balance += product.principal
+        account.save(update_fields=["balance"])
+        product.status = "closed"
+        product.save(update_fields=["status"])
+        tx = Transaction.objects.create(
+            receiver=account,
+            initiated_by=request.user,
+            kind="deposit",
+            amount=product.principal,
+            description="Simulated premature deposit closure with no accrued interest",
+        )
+        TransactionLedger.objects.create(
+            transaction=tx,
+            account=account,
+            direction="credit",
+            amount=product.principal,
+            balance_after=account.balance,
+        )
+        audit(request, "deposit.closed", product)
+        return Response(status=204)
+
+
+class CardViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = CardSerializer
+
+    def get_queryset(self):
+        return BankCard.objects.filter(owner=self.request.user).select_related(
+            "account"
+        )
+
+    @action(detail=False, methods=["post"])
+    def request_card(self, request):
+        try:
+            account = BankAccount.objects.get(
+                id=request.data.get("account_id"), owner=request.user, status="active"
+            )
+        except BankAccount.DoesNotExist:
+            return Response(
+                {"detail": "Choose one of your active accounts."}, status=400
+            )
+        card = BankCard.objects.create(
+            owner=request.user,
+            account=account,
+            last_four=f"{secrets.randbelow(10000):04d}",
+            expiry_month=timezone.localdate().month,
+            expiry_year=timezone.localdate().year + 3,
+        )
+        audit(request, "card.issued", card)
+        return Response(
+            CardSerializer(card, context={"request": request}).data, status=201
+        )
+
+    @action(detail=True, methods=["post"])
+    def toggle(self, request, pk=None):
+        card = self.get_object()
+        card.status = "blocked" if card.status == "active" else "active"
+        card.save(update_fields=["status"])
+        audit(request, "card.status_changed", card)
+        return Response(self.get_serializer(card).data)
+
+    @action(detail=True, methods=["post"])
+    def replacement(self, request, pk=None):
+        old = self.get_object()
+        old.status = "replaced"
+        old.save(update_fields=["status"])
+        card = BankCard.objects.create(
+            owner=request.user,
+            account=old.account,
+            last_four=f"{secrets.randbelow(10000):04d}",
+            expiry_month=timezone.localdate().month,
+            expiry_year=timezone.localdate().year + 3,
+            daily_limit=old.daily_limit,
+        )
+        audit(request, "card.replacement_requested", card)
+        return Response(self.get_serializer(card).data, status=201)
+
+    @action(detail=True, methods=["post"])
+    def set_limit(self, request, pk=None):
+        card = self.get_object()
+        try:
+            limit = Decimal(str(request.data.get("daily_limit", "")))
+        except InvalidOperation:
+            return Response({"detail": "Enter a valid limit."}, status=400)
+        if limit < Decimal("1000") or limit > Decimal("200000"):
+            return Response(
+                {"detail": "Choose a demo limit between ₹1,000 and ₹2,00,000."},
+                status=400,
+            )
+        if not check_password(
+            str(request.data.get("transaction_pin", "")),
+            request.user.profile.transaction_pin,
+        ):
+            return Response({"detail": "Transaction PIN is incorrect."}, status=403)
+        card.daily_limit = limit
+        card.save(update_fields=["daily_limit"])
+        audit(request, "card.limit_changed", card, {"daily_limit": str(limit)})
+        return Response(self.get_serializer(card).data)
+
+
+class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
+    serializer_class = NotificationSerializer
+
+    def get_queryset(self):
+        return Notification.objects.filter(owner=self.request.user)
+
+    @action(detail=True, methods=["post"])
+    def read(self, request, pk=None):
+        item = self.get_object()
+        item.is_read = True
+        item.save(update_fields=["is_read"])
+        return Response(self.get_serializer(item).data)
+
+    @action(detail=False, methods=["post"])
+    def read_all(self, request):
+        self.get_queryset().filter(is_read=False).update(is_read=True)
+        return Response({"updated": True})
+
+
+class DashboardView(APIView):
+    def get(self, request):
+        accounts = BankAccount.objects.filter(owner=request.user, status="active")
+        now = timezone.now()
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        txs = Transaction.objects.filter(
+            Q(sender__owner=request.user) | Q(receiver__owner=request.user),
+            created_at__gte=start,
+        ).distinct()
+        monthly_income = txs.filter(receiver__owner=request.user).exclude(
+            kind="transfer", sender__owner=request.user
+        ).aggregate(v=Sum("amount"))["v"] or Decimal("0")
+        monthly_expenses = txs.filter(sender__owner=request.user).aggregate(
+            v=Sum("amount")
+        )["v"] or Decimal("0")
+        recent = (
+            Transaction.objects.filter(
+                Q(sender__owner=request.user) | Q(receiver__owner=request.user)
+            )
+            .distinct()
+            .order_by("-created_at")[:6]
+        )
+        return Response(
+            {
+                "customer_name": request.user.first_name
+                or request.user.get_full_name()
+                or request.user.email,
+                "total_balance": sum((a.balance for a in accounts), Decimal("0")),
+                "savings_balance": accounts.filter(account_type="savings").aggregate(
+                    v=Sum("balance")
+                )["v"]
+                or Decimal("0"),
+                "current_balance": accounts.filter(account_type="current").aggregate(
+                    v=Sum("balance")
+                )["v"]
+                or Decimal("0"),
+                "monthly_income": monthly_income,
+                "monthly_expenses": monthly_expenses,
+                "accounts": AccountSerializer(accounts, many=True).data,
+                "recent_transactions": TransactionSerializer(
+                    recent, many=True, context={"request": request}
+                ).data,
+                "unread_notifications": request.user.notifications.filter(
+                    is_read=False
+                ).count(),
+                "account_status": (
+                    "Active" if accounts.exists() else "No active accounts"
+                ),
+            }
+        )
+
+
+class StatementView(APIView):
+    def get(self, request):
+        qs = (
+            Transaction.objects.filter(
+                Q(sender__owner=request.user) | Q(receiver__owner=request.user)
+            )
+            .select_related("sender", "receiver")
+            .distinct()
+            .order_by("created_at")
+        )
+        if request.query_params.get("output") == "pdf":
+            from reportlab.lib.pagesizes import A4
+            from reportlab.pdfgen import canvas
+
+            output = BytesIO()
+            pdf = canvas.Canvas(output, pagesize=A4)
+            width, height = A4
+            y = height - 52
+            pdf.setTitle("BankPro Demo Statement")
+            pdf.setFont("Helvetica-Bold", 18)
+            pdf.drawString(42, y, "BankPro · Demo account statement")
+            y -= 22
+            pdf.setFont("Helvetica", 9)
+            pdf.drawString(
+                42, y, f"Customer: {request.user.get_full_name() or request.user.email}"
+            )
+            y -= 14
+            pdf.drawString(
+                42, y, "Simulated activity only · No real funds or payment processing"
+            )
+            y -= 25
+            pdf.setFont("Helvetica-Bold", 8)
+            pdf.drawString(42, y, "DATE / REFERENCE")
+            pdf.drawString(195, y, "TYPE / DESCRIPTION")
+            pdf.drawRightString(width - 42, y, "AMOUNT (INR)")
+            y -= 10
+            pdf.line(42, y, width - 42, y)
+            y -= 13
+            pdf.setFont("Helvetica", 7.5)
+            for item in qs:
+                if y < 55:
+                    pdf.showPage()
+                    y = height - 50
+                    pdf.setFont("Helvetica", 7.5)
+                pdf.drawString(
+                    42, y, item.created_at.strftime("%d %b %Y") + " · " + item.reference
+                )
+                pdf.drawString(
+                    195,
+                    y,
+                    (item.kind.replace("_", " ").title() + " · " + item.description)[
+                        :55
+                    ],
+                )
+                pdf.drawRightString(width - 42, y, f"{item.amount:,.2f}")
+                y -= 14
+            pdf.setFont("Helvetica-Oblique", 7)
+            pdf.drawString(
+                42,
+                32,
+                "This document is generated by a local demonstration application and is not a bank statement.",
+            )
+            pdf.save()
+            response = HttpResponse(output.getvalue(), content_type="application/pdf")
+            response["Content-Disposition"] = (
+                'attachment; filename="bankpro-demo-statement.pdf"'
+            )
+            return response
+        response = HttpResponse(content_type="text/csv")
+        response["Content-Disposition"] = 'attachment; filename="bankpro-statement.csv"'
+        w = csv.writer(response)
+        w.writerow(
+            [
+                "Reference",
+                "Date",
+                "Type",
+                "Status",
+                "Debit account ending",
+                "Credit account ending",
+                "Amount",
+                "Description",
+            ]
+        )
+        for x in qs:
+            w.writerow(
+                [
+                    x.reference,
+                    x.created_at.isoformat(),
+                    x.kind,
+                    x.status,
+                    x.sender.account_number[-4:] if x.sender else "",
+                    x.receiver.account_number[-4:] if x.receiver else "",
+                    x.amount,
+                    x.description,
+                ]
+            )
+        return response
+
+
+class AdminOverviewView(APIView):
+    permission_classes = [IsAdminUser]
+
+    def get(self, request):
+        return Response(
+            {
+                "customers": User.objects.filter(is_staff=False).count(),
+                "accounts": BankAccount.objects.count(),
+                "deposits": Transaction.objects.filter(
+                    kind="deposit", status="completed"
+                ).aggregate(v=Sum("amount"))["v"]
+                or 0,
+                "withdrawals": Transaction.objects.filter(
+                    kind="withdrawal", status="completed"
+                ).aggregate(v=Sum("amount"))["v"]
+                or 0,
+                "transactions": Transaction.objects.count(),
+                "pending_loans": LoanApplication.objects.filter(
+                    status="pending"
+                ).count(),
+                "loan_applications": LoanApplication.objects.count(),
+            }
+        )
