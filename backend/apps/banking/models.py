@@ -1,8 +1,9 @@
 import secrets
 import uuid
+import bcrypt
 from decimal import Decimal
 from django.conf import settings
-from django.contrib.auth.hashers import make_password
+from django.contrib.auth.hashers import check_password, make_password
 from django.core.validators import MinValueValidator
 from django.db import models
 from django.utils import timezone
@@ -26,11 +27,31 @@ class CustomerProfile(models.Model):
     gender = models.CharField(max_length=30, blank=True)
     pan_number = models.CharField(max_length=10, blank=True)
     transaction_pin = models.CharField(max_length=128, blank=True)
+    pin_failed_attempts = models.PositiveSmallIntegerField(default=0)
+    pin_locked_until = models.DateTimeField(null=True, blank=True)
     email_verified = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
 
     def set_pin(self, pin):
-        self.transaction_pin = make_password(pin)
+        self.transaction_pin = make_password(str(pin))
+
+    def check_pin(self, pin):
+        candidate = str(pin or "")
+        if not candidate.isascii() or not candidate.isdigit() or len(candidate) != 6:
+            return False
+        stored = self.transaction_pin
+        if stored.startswith(("$2a$", "$2b$", "$2y$")):
+            try:
+                if not bcrypt.checkpw(
+                    candidate.encode("utf-8"), stored.encode("ascii")
+                ):
+                    return False
+                self.set_pin(candidate)
+                self.save(update_fields=["transaction_pin"])
+                return True
+            except (ValueError, TypeError):
+                return False
+        return bool(stored and check_password(candidate, stored))
 
     def __str__(self):
         return self.user.get_full_name() or self.user.email
@@ -43,6 +64,17 @@ class EmailVerification(models.Model):
         related_name="email_verification",
     )
     token = models.CharField(max_length=64, unique=True)
+    expires_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class PinResetToken(models.Model):
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="pin_reset_token",
+    )
+    token_hash = models.CharField(max_length=128)
     expires_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
 

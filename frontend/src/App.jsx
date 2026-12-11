@@ -354,8 +354,8 @@ function NotifDot() {
 }
 function AuthPage({ onLogin, register = false }) {
   const [form, setForm] = useState({
-      email: "demo@bankpro.local",
-      password: "DemoBank!2026",
+      email: "customer1@demobank.test",
+      password: "Demo@123",
       first_name: "",
       last_name: "",
       phone: "",
@@ -365,6 +365,7 @@ function AuthPage({ onLogin, register = false }) {
       pan_number: "",
       confirm_password: "",
       transaction_pin: "",
+      confirm_transaction_pin: "",
     }),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false),
@@ -373,6 +374,10 @@ function AuthPage({ onLogin, register = false }) {
   const change = (e) => setForm({ ...form, [e.target.name]: e.target.value });
   const submit = async (e) => {
     e.preventDefault();
+    if (register && form.transaction_pin !== form.confirm_transaction_pin) {
+      setError("Transaction PIN and confirmation do not match.");
+      return;
+    }
     setBusy(true);
     setError("");
     try {
@@ -550,14 +555,29 @@ function AuthPage({ onLogin, register = false }) {
                   onChange={change}
                 />
               </Field>
-              <Field label="Transaction PIN (4–6 digits)">
+              <Field label="Transaction PIN (6 digits)">
                 <input
                   required
+                  type="password"
                   inputMode="numeric"
-                  minLength={4}
+                  pattern="[0-9]{6}"
+                  minLength={6}
                   maxLength={6}
                   name="transaction_pin"
                   value={form.transaction_pin}
+                  onChange={change}
+                />
+              </Field>
+              <Field label="Confirm transaction PIN">
+                <input
+                  required
+                  type="password"
+                  inputMode="numeric"
+                  pattern="[0-9]{6}"
+                  minLength={6}
+                  maxLength={6}
+                  name="confirm_transaction_pin"
+                  value={form.confirm_transaction_pin}
                   onChange={change}
                 />
               </Field>
@@ -587,15 +607,15 @@ function AuthPage({ onLogin, register = false }) {
               <span>
                 <b>Try the demo account</b>
                 <br />
-                demo@bankpro.local · DemoBank!2026
+                customer1@demobank.test · Demo@123
               </span>
               <button
                 type="button"
                 onClick={() =>
                   setForm({
                     ...form,
-                    email: "demo@bankpro.local",
-                    password: "DemoBank!2026",
+                    email: "customer1@demobank.test",
+                    password: "Demo@123",
                   })
                 }
               >
@@ -763,29 +783,15 @@ function Loading({ error, retry }) {
 }
 function Dashboard({ user }) {
   const { data: d, loading, error, refresh } = useApi("/dashboard/", {});
-  const { data: tx } = useApi("/transactions/", []);
   const chart = useMemo(() => {
-    const days = Array.from({ length: 7 }, (_, i) => {
-      const dt = new Date();
-      dt.setDate(dt.getDate() - 6 + i);
-      return {
-        key: dt.toLocaleDateString("en", { weekday: "short" }),
-        date: dt.toDateString(),
-        incoming: 0,
-        outgoing: 0,
-      };
-    });
-    (Array.isArray(tx) ? tx : []).forEach((t) => {
-      const day = days.find(
-        (x) => x.date === new Date(t.created_at).toDateString(),
-      );
-      if (day) {
-        if (t.direction === "credit") day.incoming += Number(t.amount);
-        else day.outgoing += Number(t.amount);
-      }
-    });
-    return days;
-  }, [tx]);
+    return (d.weekly_cashflow || []).map((day) => ({
+      key: new Date(`${day.date}T12:00:00`).toLocaleDateString("en", {
+        weekday: "short",
+      }),
+      incoming: Number(day.incoming),
+      outgoing: Number(day.outgoing),
+    }));
+  }, [d.weekly_cashflow]);
   const quick = [
     ["Transfer money", "/transfer", ArrowUpRight],
     ["Pay a bill", "/bills", FileText],
@@ -812,7 +818,10 @@ function Dashboard({ user }) {
             {d.customer_name || user.name?.split(" ")[0] || "there"}{" "}
             <span>✳</span>
           </h1>
-          <p>Here’s your financial overview for today.</p>
+          <p>
+            Customer ID {d.customer_id || "—"} ·{" "}
+            {d.account_status || "Loading account status"}
+          </p>
         </div>
         <Link className="btn-soft" to="/accounts">
           <Wallet size={16} /> Manage accounts
@@ -857,6 +866,29 @@ function Dashboard({ user }) {
           icon={ArrowDownLeft}
           tone="purple"
           foot="Received this month"
+        />
+      </div>
+      <div className="dashboard-total-grid">
+        <StatCard
+          label="Total deposits"
+          value={money(d.total_deposits)}
+          icon={ArrowDownLeft}
+          tone="mint"
+          foot="All completed deposits"
+        />
+        <StatCard
+          label="Total withdrawals"
+          value={money(d.total_withdrawals)}
+          icon={ArrowUpRight}
+          tone="blue"
+          foot="All completed withdrawals"
+        />
+        <StatCard
+          label="Transfers sent"
+          value={money(d.total_transfers_sent)}
+          icon={ArrowLeftRight}
+          tone="purple"
+          foot="Completed external transfers"
         />
       </div>
       <div className="dashboard-grid">
@@ -1160,18 +1192,18 @@ function PinField({ value, onChange }) {
         type="password"
         required
         inputMode="numeric"
-        minLength={4}
+        minLength={6}
         maxLength={6}
-        pattern="[0-9]{4,6}"
+        pattern="[0-9]{6}"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        placeholder="4–6 digit PIN"
+        placeholder="6 digit PIN"
       />
     </Field>
   );
 }
 function CashDesk({ toast }) {
-  const { data: accounts } = useApi("/accounts/");
+  const { data: accounts, refresh: refreshAccounts } = useApi("/accounts/");
   const [form, setForm] = useState({
     kind: "deposit",
     channel: "cash",
@@ -1196,6 +1228,7 @@ function CashDesk({ toast }) {
       }
       setReceipt(data);
       toast(`${titleCase(form.kind)} simulated successfully.`);
+      refreshAccounts();
       setForm({ ...form, amount: "", transaction_pin: "" });
     } catch (e) {
       toast(messageOf(e));
@@ -1233,7 +1266,7 @@ function CashDesk({ toast }) {
                 onChange={(e) => setForm({ ...form, channel: e.target.value })}
               >
                 {(form.kind === "deposit"
-                  ? ["cash", "bank"]
+                  ? ["cash", "bank", "upi"]
                   : ["cash", "ATM"]
                 ).map((x) => (
                   <option key={x} value={x}>
@@ -1282,8 +1315,8 @@ function CashDesk({ toast }) {
               <span>
                 <b>Deposits</b>
                 <small>
-                  Add simulated funds to the selected account and record a
-                  credit.
+                  Add simulated cash, bank, or UPI funds to the selected
+                  account.
                 </small>
               </span>
             </div>
@@ -1292,7 +1325,8 @@ function CashDesk({ toast }) {
               <span>
                 <b>Withdrawals</b>
                 <small>
-                  Check available and minimum balances before recording a debit.
+                  Check available balance, account status, minimum balance, and
+                  daily limits before recording a debit.
                 </small>
               </span>
             </div>
@@ -1336,7 +1370,7 @@ function CashDesk({ toast }) {
   );
 }
 function Transfer({ toast }) {
-  const { data: accounts } = useApi("/accounts/"),
+  const { data: accounts, refresh: refreshAccounts } = useApi("/accounts/"),
     { data: bens } = useApi("/beneficiaries/");
   const [form, setForm] = useState({
       from_account_id: "",
@@ -1373,6 +1407,7 @@ function Transfer({ toast }) {
       }
       setReceipt(data);
       toast("Transfer simulated successfully.");
+      refreshAccounts();
       setForm({
         ...form,
         amount: "",
@@ -1551,14 +1586,25 @@ function Transfer({ toast }) {
 }
 function Beneficiaries({ toast }) {
   const { data: rows, loading, error, refresh } = useApi("/beneficiaries/");
-  const [form, setForm] = useState({ account_number: "", nickname: "" }),
+  const [form, setForm] = useState({
+      account_number: "",
+      confirm_account_number: "",
+      nickname: "",
+    }),
     [busy, setBusy] = useState(false);
   const add = async (e) => {
     e.preventDefault();
+    if (form.account_number !== form.confirm_account_number) {
+      toast("The account numbers do not match.");
+      return;
+    }
     setBusy(true);
     try {
-      await api.post("/beneficiaries/", form);
-      setForm({ account_number: "", nickname: "" });
+      await api.post("/beneficiaries/", {
+        account_number: form.account_number,
+        nickname: form.nickname,
+      });
+      setForm({ account_number: "", confirm_account_number: "", nickname: "" });
       toast("Beneficiary added securely.");
       refresh();
     } catch (e) {
@@ -1587,20 +1633,33 @@ function Beneficiaries({ toast }) {
       <div className="form-layout">
         <Panel
           title="Add beneficiary"
-          sub="Enter the 14-digit account number of another BankPro customer."
+          sub="Enter and confirm another BankPro customer's account number."
         >
           <form className="bank-form" onSubmit={add}>
             <Field label="Account number">
               <input
                 required
-                minLength={14}
+                minLength={12}
                 maxLength={14}
-                pattern="[0-9]{14}"
+                pattern="[0-9]{12,14}"
                 value={form.account_number}
                 onChange={(e) =>
                   setForm({ ...form, account_number: e.target.value })
                 }
-                placeholder="14 digit account number"
+                placeholder="12–14 digit account number"
+              />
+            </Field>
+            <Field label="Confirm account number">
+              <input
+                required
+                minLength={12}
+                maxLength={14}
+                pattern="[0-9]{12,14}"
+                value={form.confirm_account_number}
+                onChange={(e) =>
+                  setForm({ ...form, confirm_account_number: e.target.value })
+                }
+                placeholder="Re-enter account number"
               />
             </Field>
             <Field label="Nickname (optional)">
@@ -1655,8 +1714,10 @@ function Beneficiaries({ toast }) {
   );
 }
 function Transactions() {
+  const { data: accounts } = useApi("/accounts/");
   const [filters, setFilters] = useState({
       search: "",
+      account_id: "",
       type: "",
       status: "",
       from: "",
@@ -1664,17 +1725,26 @@ function Transactions() {
       ordering: "-created_at",
     }),
     [rows, setRows] = useState([]),
+    [page, setPage] = useState(1),
+    [resultCount, setResultCount] = useState(0),
+    [hasNext, setHasNext] = useState(false),
+    [hasPrevious, setHasPrevious] = useState(false),
     [loading, setLoading] = useState(true),
     [error, setError] = useState("");
   const load = async () => {
     setLoading(true);
     try {
       const { data } = await api.get("/transactions/", {
-        params: Object.fromEntries(
-          Object.entries(filters).filter(([, v]) => v),
-        ),
+        params: {
+          ...Object.fromEntries(Object.entries(filters).filter(([, v]) => v)),
+          page,
+          page_size: 25,
+        },
       });
-      setRows(data);
+      setRows(Array.isArray(data) ? data : data.results || []);
+      setResultCount(Array.isArray(data) ? data.length : data.count || 0);
+      setHasNext(Boolean(data.next));
+      setHasPrevious(Boolean(data.previous));
       setError("");
     } catch (e) {
       setError(messageOf(e));
@@ -1684,11 +1754,20 @@ function Transactions() {
   };
   useEffect(() => {
     load();
-  }, [JSON.stringify(filters)]);
+  }, [JSON.stringify(filters), page]);
+  const updateFilter = (key, value) => {
+    setPage(1);
+    setFilters({ ...filters, [key]: value });
+  };
   const downloadStatement = async (format) => {
     try {
       const r = await api.get("/statement/", {
-        params: format === "pdf" ? { output: "pdf" } : {},
+        params: {
+          ...(format === "pdf" ? { output: "pdf" } : {}),
+          from: filters.from || undefined,
+          to: filters.to || undefined,
+          account_id: filters.account_id || undefined,
+        },
         responseType: "blob",
       });
       const url = URL.createObjectURL(r.data);
@@ -1733,12 +1812,24 @@ function Transactions() {
           <input
             placeholder="Search reference or description"
             value={filters.search}
-            onChange={(e) => setFilters({ ...filters, search: e.target.value })}
+            onChange={(e) => updateFilter("search", e.target.value)}
           />
         </label>
         <select
+          value={filters.account_id}
+          onChange={(e) => updateFilter("account_id", e.target.value)}
+          aria-label="Filter by account"
+        >
+          <option value="">All accounts</option>
+          {accounts.map((a) => (
+            <option key={a.id} value={a.id}>
+              {titleCase(a.account_type)} ···· {a.account_number.slice(-4)}
+            </option>
+          ))}
+        </select>
+        <select
           value={filters.type}
-          onChange={(e) => setFilters({ ...filters, type: e.target.value })}
+          onChange={(e) => updateFilter("type", e.target.value)}
         >
           <option value="">All types</option>
           {["transfer", "deposit", "withdrawal", "bill_payment"].map((x) => (
@@ -1749,7 +1840,7 @@ function Transactions() {
         </select>
         <select
           value={filters.status}
-          onChange={(e) => setFilters({ ...filters, status: e.target.value })}
+          onChange={(e) => updateFilter("status", e.target.value.toLowerCase())}
         >
           <option value="">All status</option>
           {["completed", "pending", "failed"].map((x) => (
@@ -1759,18 +1850,18 @@ function Transactions() {
         <input
           type="date"
           value={filters.from}
-          onChange={(e) => setFilters({ ...filters, from: e.target.value })}
+          onChange={(e) => updateFilter("from", e.target.value)}
           aria-label="From date"
         />
         <input
           type="date"
           value={filters.to}
-          onChange={(e) => setFilters({ ...filters, to: e.target.value })}
+          onChange={(e) => updateFilter("to", e.target.value)}
           aria-label="To date"
         />
         <select
           value={filters.ordering}
-          onChange={(e) => setFilters({ ...filters, ordering: e.target.value })}
+          onChange={(e) => updateFilter("ordering", e.target.value)}
         >
           <option value="-created_at">Newest first</option>
           <option value="created_at">Oldest first</option>
@@ -1780,7 +1871,7 @@ function Transactions() {
       </div>
       <Panel
         title="All activity"
-        sub={`${rows.length} results`}
+        sub={`${resultCount} results · page ${page}`}
         className="table-panel"
       >
         {error ? (
@@ -1788,7 +1879,26 @@ function Transactions() {
         ) : loading ? (
           <Loading />
         ) : (
-          <TransactionTable rows={rows} />
+          <>
+            <TransactionTable rows={rows} />
+            <div className="pagination-controls">
+              <button
+                className="btn-soft"
+                disabled={!hasPrevious || loading}
+                onClick={() => setPage((value) => Math.max(1, value - 1))}
+              >
+                Previous
+              </button>
+              <span>{resultCount} transactions</span>
+              <button
+                className="btn-soft"
+                disabled={!hasNext || loading}
+                onClick={() => setPage((value) => value + 1)}
+              >
+                Next
+              </button>
+            </div>
+          </>
         )}
       </Panel>
     </>
@@ -2384,7 +2494,7 @@ function Cards({ toast }) {
                     onChange={(e) =>
                       setPins({ ...pins, [c.id]: e.target.value })
                     }
-                    placeholder="4–6 digits"
+                    placeholder="6 digits"
                   />
                 </Field>
               </div>
@@ -2483,7 +2593,10 @@ function Profile({ toast, user, setUser, onLogout }) {
       confirm_password: "",
       current_pin: "",
       new_pin: "",
+      confirm_pin: "",
+      pin_reset_code: "",
     });
+  const [pinResetSent, setPinResetSent] = useState(false);
   useEffect(() => {
     api
       .get("/profile/")
@@ -2547,13 +2660,67 @@ function Profile({ toast, user, setUser, onLogout }) {
   };
   const changePin = async (e) => {
     e.preventDefault();
+    if (security.new_pin !== security.confirm_pin) {
+      toast("Transaction PIN and confirmation do not match.");
+      return;
+    }
     try {
-      await api.post("/auth/pin/change/", {
-        current_pin: security.current_pin,
-        new_pin: security.new_pin,
+      await api.post(
+        user.transaction_pin_set ? "/auth/pin/change/" : "/auth/pin/setup/",
+        {
+          current_pin: security.current_pin,
+          new_pin: security.new_pin,
+          confirm_pin: security.confirm_pin,
+        },
+      );
+      setUser({ ...user, transaction_pin_set: true });
+      setSecurity({
+        ...security,
+        current_pin: "",
+        new_pin: "",
+        confirm_pin: "",
       });
-      setSecurity({ ...security, current_pin: "", new_pin: "" });
-      toast("Transaction PIN changed.");
+      toast(
+        user.transaction_pin_set
+          ? "Transaction PIN changed."
+          : "Transaction PIN set.",
+      );
+    } catch (e) {
+      toast(messageOf(e));
+    }
+  };
+  const requestPinReset = async () => {
+    try {
+      const { data } = await api.post("/auth/pin/forgot/");
+      setPinResetSent(true);
+      toast(
+        data.detail + " Check the Django server console in local demo mode.",
+      );
+    } catch (e) {
+      toast(messageOf(e));
+    }
+  };
+  const resetPin = async (e) => {
+    e.preventDefault();
+    if (security.new_pin !== security.confirm_pin) {
+      toast("Transaction PIN and confirmation do not match.");
+      return;
+    }
+    try {
+      await api.post("/auth/pin/reset/", {
+        reset_code: security.pin_reset_code,
+        new_pin: security.new_pin,
+        confirm_pin: security.confirm_pin,
+      });
+      setUser({ ...user, transaction_pin_set: true });
+      setSecurity({
+        ...security,
+        new_pin: "",
+        confirm_pin: "",
+        pin_reset_code: "",
+      });
+      setPinResetSent(false);
+      toast("Transaction PIN reset.");
     } catch (e) {
       toast(messageOf(e));
     }
@@ -2709,13 +2876,25 @@ function Profile({ toast, user, setUser, onLogout }) {
             <button className="btn-soft">Change password</button>
           </form>
           <form className="security-form" onSubmit={changePin}>
-            <h4>Change transaction PIN</h4>
-            <div className="field-row">
-              <Field label="Current PIN">
+            <h4>
+              {user.transaction_pin_set
+                ? "Change transaction PIN"
+                : "Set transaction PIN"}
+            </h4>
+            {!user.transaction_pin_set && (
+              <p>
+                Use a separate 6-digit PIN; it must not match your login
+                password.
+              </p>
+            )}
+            {user.transaction_pin_set && (
+              <Field label="Current transaction PIN">
                 <input
                   type="password"
+                  inputMode="numeric"
+                  pattern="[0-9]{6}"
                   required
-                  minLength={4}
+                  minLength={6}
                   maxLength={6}
                   value={security.current_pin}
                   onChange={(e) =>
@@ -2723,11 +2902,15 @@ function Profile({ toast, user, setUser, onLogout }) {
                   }
                 />
               </Field>
-              <Field label="New PIN">
+            )}
+            <div className="field-row">
+              <Field label="New transaction PIN">
                 <input
                   type="password"
+                  inputMode="numeric"
+                  pattern="[0-9]{6}"
                   required
-                  minLength={4}
+                  minLength={6}
                   maxLength={6}
                   value={security.new_pin}
                   onChange={(e) =>
@@ -2735,9 +2918,81 @@ function Profile({ toast, user, setUser, onLogout }) {
                   }
                 />
               </Field>
+              <Field label="Confirm transaction PIN">
+                <input
+                  type="password"
+                  inputMode="numeric"
+                  pattern="[0-9]{6}"
+                  required
+                  minLength={6}
+                  maxLength={6}
+                  value={security.confirm_pin}
+                  onChange={(e) =>
+                    setSecurity({ ...security, confirm_pin: e.target.value })
+                  }
+                />
+              </Field>
             </div>
-            <button className="btn-soft">Update PIN</button>
+            <button className="btn-soft">
+              {user.transaction_pin_set ? "Update PIN" : "Set PIN"}
+            </button>
+            {user.transaction_pin_set && !pinResetSent && (
+              <button
+                type="button"
+                className="btn-link"
+                onClick={requestPinReset}
+              >
+                Forgot transaction PIN?
+              </button>
+            )}
           </form>
+          {pinResetSent && (
+            <form className="security-form" onSubmit={resetPin}>
+              <h4>Reset transaction PIN</h4>
+              <p>Enter the code sent to your verified email address.</p>
+              <Field label="PIN reset code">
+                <input
+                  required
+                  autoComplete="one-time-code"
+                  value={security.pin_reset_code}
+                  onChange={(e) =>
+                    setSecurity({ ...security, pin_reset_code: e.target.value })
+                  }
+                />
+              </Field>
+              <div className="field-row">
+                <Field label="New transaction PIN">
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    pattern="[0-9]{6}"
+                    required
+                    minLength={6}
+                    maxLength={6}
+                    value={security.new_pin}
+                    onChange={(e) =>
+                      setSecurity({ ...security, new_pin: e.target.value })
+                    }
+                  />
+                </Field>
+                <Field label="Confirm transaction PIN">
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    pattern="[0-9]{6}"
+                    required
+                    minLength={6}
+                    maxLength={6}
+                    value={security.confirm_pin}
+                    onChange={(e) =>
+                      setSecurity({ ...security, confirm_pin: e.target.value })
+                    }
+                  />
+                </Field>
+              </div>
+              <button className="btn-soft">Reset PIN</button>
+            </form>
+          )}
           <div className="security-list">
             <div>
               <ShieldCheck />
@@ -2805,7 +3060,10 @@ function AdminOverview() {
           {[
             ["Customers", data.customers, UserRound],
             ["Accounts", data.accounts, Wallet],
+            ["Active accounts", data.active_accounts, Check],
             ["Transactions", data.transactions, Activity],
+            ["Transfers", data.transfers, ArrowLeftRight],
+            ["Transaction volume", money(data.transaction_volume), ArrowDownUp],
             ["Deposits", money(data.deposits), Landmark],
             ["Withdrawals", money(data.withdrawals), ArrowUpRight],
             ["Pending loans", data.pending_loans, HandCoins],

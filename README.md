@@ -25,7 +25,15 @@ python manage.py runserver
 
 API: `http://127.0.0.1:8000/api/` · Swagger: `http://127.0.0.1:8000/api/docs/` · Django admin: `http://127.0.0.1:8000/admin/`.
 
-Demo sign-in: `demo@bankpro.local` / `DemoBank!2026`; transaction PIN: `246810`. A saved transfer recipient is `friend@bankpro.local` (PIN `135790`). These seeded credentials are for local demonstration only. Use `python manage.py createsuperuser` for staff access.
+Seeded local demo users (created by `python manage.py seed_demo`):
+
+| Role | Email | Password | Account | Starting balance | Transaction PIN |
+| --- | --- | --- | --- | ---: | --- |
+| Customer A | `customer1@demobank.test` | `Demo@123` | `100000000001` | ₹10,000 | `123456` |
+| Customer B | `customer2@demobank.test` | `Demo@123` | `100000000002` | ₹5,000 | `123456` |
+| Admin | `admin@demobank.test` | `Admin@123` | — | — | — |
+
+New PINs use Django's configured password hasher and are checked with Django's `check_password()`. Existing bcrypt PIN hashes from older local versions are verified and upgraded after a valid PIN entry. The demo PIN is configured only when a seeded profile is first created or has no PIN. Re-running the seed command preserves existing balances, passwords, and configured PINs. Do not use these credentials outside local development. `bcrypt` remains listed as a dependency only for verifying older stored demo PIN hashes.
 
 ## Start the frontend
 
@@ -42,11 +50,12 @@ Open `http://127.0.0.1:5173`. Set `VITE_API_URL` in `.env` when the API is hoste
 
 ## Demo workflows
 
-- Register, verify email, sign in, edit profile, and change password or transaction PIN.
+- Register, verify email, sign in, edit profile, and change password or transaction PIN. Transaction PINs can be set, changed, or reset by a code sent to the verified email address.
 - Create and close zero-balance accounts, save/delete beneficiaries, transfer to own accounts or saved customers, simulate cash deposits/withdrawals, pay bills, and open/close fixed or recurring demo deposits.
 - Transfers require a unique idempotency UUID and transaction PIN. Debits, credits, ledger entries, audit rows, and notifications are written inside database transactions. Transfers to other customers require a saved beneficiary.
+- Cash withdrawals enforce a per-account daily cap of ₹50,000 by default; set `DAILY_WITHDRAWAL_LIMIT` in `backend/.env` to change the local simulation limit.
 - Future bill dates create pending, uncharged schedules. Run `python manage.py process_scheduled_bills` daily to process due demo bills; running it repeatedly is safe. Cancelling a pending bill marks it cancelled without debiting the account.
-- Transaction history supports search, date/type/status/amount filters and CSV export. Loan EMI and repayment schedules are available from the loan API; staff can approve/reject applications in Django admin.
+- Transaction history supports search, account/date/type/status/amount filters, ordering, and 25-row pagination. CSV/PDF statement exports accept `from`, `to`, and `account_id` query parameters and include opening and closing balances. Loan EMI and repayment schedules are available from the loan API; staff can approve/reject applications in Django admin.
 - Virtual card controls support block/unblock, replacement requests, and PIN-protected daily limit changes. Full card numbers and CVV are never stored.
 
 ## Email and database configuration

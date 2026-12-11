@@ -1,27 +1,32 @@
 import csv
+import math
 import os
 import secrets
 from io import BytesIO
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from django.contrib.auth import get_user_model
-from django.contrib.auth.hashers import check_password
+from django.contrib.auth.hashers import check_password, make_password
 from django.contrib.auth.password_validation import validate_password
 from django.contrib.auth.tokens import PasswordResetTokenGenerator
 from django.db import transaction
-from django.db.models import Sum, Q, Count
+from django.db.models import Sum, Q, Count, F
+from django.db.models.functions import TruncDate
 from django.http import HttpResponse
 from django.core.mail import send_mail
 from django.utils import timezone
+from django.utils.dateparse import parse_date
 from django.utils.http import urlsafe_base64_decode
 from rest_framework import generics, status, viewsets, filters, serializers
 from rest_framework.decorators import action
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import AllowAny, IsAuthenticated, IsAdminUser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework_simplejwt.views import TokenObtainPairView
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
+from rest_framework.pagination import PageNumberPagination
 from .models import (
     CustomerProfile,
     EmailVerification,
@@ -35,6 +40,7 @@ from .models import (
     BankCard,
     Notification,
     AuditLog,
+    PinResetToken,
 )
 from .serializers import (
     RegisterSerializer,
@@ -104,6 +110,77 @@ class AuthThrottle(AnonRateThrottle):
 
 class SensitiveThrottle(UserRateThrottle):
     scope = "sensitive"
+
+
+PIN_MAX_ATTEMPTS = 5
+PIN_LOCK_DURATION = timedelta(minutes=15)
+
+
+def verify_transaction_pin(user, submitted_pin):
+    profile, _ = CustomerProfile.objects.select_for_update().get_or_create(user=user)
+    if not profile.transaction_pin:
+        return Response(
+            {"detail": "Set up your transaction PIN before making this transaction."},
+            status=400,
+        )
+    now = timezone.now()
+    if profile.pin_locked_until and profile.pin_locked_until > now:
+        minutes = max(
+            1, math.ceil((profile.pin_locked_until - now).total_seconds() / 60)
+        )
+        return Response(
+            {
+                "detail": (
+                    "Too many incorrect PIN attempts. "
+                    f"Try again in {minutes} minute(s)."
+                )
+            },
+            status=423,
+        )
+    if profile.pin_locked_until:
+        profile.pin_failed_attempts = 0
+        profile.pin_locked_until = None
+        profile.save(update_fields=["pin_failed_attempts", "pin_locked_until"])
+    if not profile.check_pin(submitted_pin):
+        profile.pin_failed_attempts += 1
+        if profile.pin_failed_attempts >= PIN_MAX_ATTEMPTS:
+            profile.pin_locked_until = now + PIN_LOCK_DURATION
+            detail = (
+                "Too many incorrect PIN attempts. Transaction PIN verification "
+                "is locked for 15 minutes."
+            )
+            response_status = 423
+        else:
+            remaining = PIN_MAX_ATTEMPTS - profile.pin_failed_attempts
+            detail = f"Transaction PIN is incorrect. {remaining} attempt(s) remaining before a 15-minute lock."
+            response_status = 403
+        profile.save(update_fields=["pin_failed_attempts", "pin_locked_until"])
+        return Response({"detail": detail}, status=response_status)
+    if profile.pin_failed_attempts or profile.pin_locked_until:
+        profile.pin_failed_attempts = 0
+        profile.pin_locked_until = None
+        profile.save(update_fields=["pin_failed_attempts", "pin_locked_until"])
+    return None
+
+
+def validate_new_transaction_pin(user, request_data):
+    pin = str(request_data.get("new_pin", ""))
+    confirmation = str(request_data.get("confirm_pin", ""))
+    if not pin.isascii() or not pin.isdigit() or len(pin) != 6:
+        return None, Response(
+            {"detail": "Choose a transaction PIN containing exactly six digits."},
+            status=400,
+        )
+    if pin != confirmation:
+        return None, Response(
+            {"detail": "Transaction PIN and confirmation do not match."}, status=400
+        )
+    if user.check_password(pin):
+        return None, Response(
+            {"detail": "Transaction PIN must differ from your login password."},
+            status=400,
+        )
+    return pin, None
 
 
 class LoginView(TokenObtainPairView):
@@ -266,23 +343,120 @@ class ChangePasswordView(APIView):
 class ChangePinView(APIView):
     throttle_classes = [SensitiveThrottle]
 
+    @transaction.atomic
     def post(self, request):
-        profile = request.user.profile
-        if not check_password(
-            str(request.data.get("current_pin", "")), profile.transaction_pin
-        ):
-            return Response(
-                {"detail": "Current transaction PIN is incorrect."}, status=400
-            )
-        pin = str(request.data.get("new_pin", ""))
-        if not pin.isdigit() or len(pin) not in (4, 5, 6):
-            return Response(
-                {"detail": "Choose a new 4–6 digit numeric PIN."}, status=400
-            )
+        error = verify_transaction_pin(request.user, request.data.get("current_pin"))
+        if error:
+            if error.status_code == 403:
+                error.data["detail"] = error.data["detail"].replace(
+                    "Transaction PIN is incorrect.",
+                    "Current transaction PIN is incorrect.",
+                )
+            return error
+        pin, error = validate_new_transaction_pin(request.user, request.data)
+        if error:
+            return error
+        profile = CustomerProfile.objects.get(user=request.user)
         profile.set_pin(pin)
         profile.save(update_fields=["transaction_pin"])
         audit(request, "customer.pin_changed", profile)
         return Response({"detail": "Transaction PIN updated."})
+
+
+class SetupPinView(APIView):
+    throttle_classes = [SensitiveThrottle]
+
+    @transaction.atomic
+    def post(self, request):
+        profile, _ = CustomerProfile.objects.select_for_update().get_or_create(
+            user=request.user
+        )
+        if profile.transaction_pin:
+            return Response(
+                {
+                    "detail": (
+                        "A transaction PIN is already set. Change or reset it instead."
+                    )
+                },
+                status=400,
+            )
+        pin, error = validate_new_transaction_pin(request.user, request.data)
+        if error:
+            return error
+        profile.set_pin(pin)
+        profile.save(update_fields=["transaction_pin"])
+        audit(request, "customer.pin_set", profile)
+        return Response({"detail": "Transaction PIN set successfully."}, status=201)
+
+
+class ForgotPinView(APIView):
+    throttle_classes = [SensitiveThrottle]
+
+    def post(self, request):
+        profile, _ = CustomerProfile.objects.get_or_create(user=request.user)
+        if not profile.email_verified:
+            return Response(
+                {
+                    "detail": (
+                        "Verify your email address before resetting your transaction PIN."
+                    )
+                },
+                status=400,
+            )
+        token = secrets.token_urlsafe(32)
+        PinResetToken.objects.update_or_create(
+            user=request.user,
+            defaults={
+                "token_hash": make_password(token),
+                "expires_at": timezone.now() + timedelta(minutes=15),
+            },
+        )
+        send_mail(
+            "Reset your BankPro transaction PIN",
+            f"Your transaction PIN reset code is {token}. It expires in 15 minutes.",
+            None,
+            [request.user.email],
+        )
+        return Response(
+            {"detail": "A PIN reset code was sent to your verified email address."}
+        )
+
+
+class ResetPinView(APIView):
+    throttle_classes = [SensitiveThrottle]
+
+    @transaction.atomic
+    def post(self, request):
+        code = str(request.data.get("reset_code", ""))
+        reset_token = (
+            PinResetToken.objects.select_for_update()
+            .filter(user=request.user, expires_at__gt=timezone.now())
+            .first()
+        )
+        if not reset_token or not check_password(code, reset_token.token_hash):
+            return Response(
+                {"detail": "PIN reset code is invalid or expired. Request a new code."},
+                status=400,
+            )
+        pin, error = validate_new_transaction_pin(request.user, request.data)
+        if error:
+            return error
+        profile, _ = CustomerProfile.objects.select_for_update().get_or_create(
+            user=request.user
+        )
+        profile.set_pin(pin)
+        profile.pin_failed_attempts = 0
+        profile.pin_locked_until = None
+        profile.save(
+            update_fields=[
+                "transaction_pin",
+                "pin_failed_attempts",
+                "pin_locked_until",
+            ]
+        )
+        reset_token.delete()
+        audit(request, "customer.pin_reset", profile)
+        return Response({"detail": "Transaction PIN reset successfully."})
 
 
 class LogoutView(APIView):
@@ -307,6 +481,7 @@ class MeView(APIView):
                 "is_staff": request.user.is_staff,
                 "email_verified": profile.email_verified,
                 "profile_complete": bool(profile.phone),
+                "transaction_pin_set": bool(profile.transaction_pin),
             }
         )
 
@@ -388,6 +563,13 @@ class BeneficiaryViewSet(viewsets.ModelViewSet):
 class TransactionViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = TransactionSerializer
 
+    class Pagination(PageNumberPagination):
+        page_size = 25
+        page_size_query_param = "page_size"
+        max_page_size = 100
+
+    pagination_class = Pagination
+
     def get_queryset(self):
         qs = (
             Transaction.objects.filter(
@@ -402,10 +584,28 @@ class TransactionViewSet(viewsets.ReadOnlyModelViewSet):
             qs = qs.filter(kind=p["type"])
         if p.get("status"):
             qs = qs.filter(status=p["status"])
-        if p.get("from"):
-            qs = qs.filter(created_at__date__gte=p["from"])
-        if p.get("to"):
-            qs = qs.filter(created_at__date__lte=p["to"])
+        start_date = parse_date(p["from"]) if p.get("from") else None
+        end_date = parse_date(p["to"]) if p.get("to") else None
+        if p.get("from") and not start_date:
+            raise ValidationError({"from": "Enter a valid date (YYYY-MM-DD)."})
+        if p.get("to") and not end_date:
+            raise ValidationError({"to": "Enter a valid date (YYYY-MM-DD)."})
+        if start_date and end_date and start_date > end_date:
+            raise ValidationError({"to": "End date must not precede start date."})
+        if start_date:
+            qs = qs.filter(created_at__date__gte=start_date)
+        if end_date:
+            qs = qs.filter(created_at__date__lte=end_date)
+        if p.get("account_id"):
+            try:
+                account_id = int(p["account_id"])
+            except (TypeError, ValueError):
+                raise ValidationError({"account_id": "Choose a valid account."})
+            if not BankAccount.objects.filter(
+                id=account_id, owner=self.request.user
+            ).exists():
+                raise NotFound("Account not found.")
+            qs = qs.filter(Q(sender_id=account_id) | Q(receiver_id=account_id))
         if p.get("min_amount"):
             try:
                 qs = qs.filter(amount__gte=Decimal(p["min_amount"]))
@@ -442,6 +642,9 @@ class TransferView(APIView):
                 },
                 status=400,
             )
+        pin_error = verify_transaction_pin(request.user, data.get("transaction_pin"))
+        if pin_error:
+            return pin_error
         existing = Transaction.objects.filter(
             idempotency_key=key, initiated_by=request.user
         ).first()
@@ -469,16 +672,13 @@ class TransferView(APIView):
         if method not in {"IMPS", "NEFT", "RTGS"}:
             return Response({"detail": "Choose IMPS, NEFT, or RTGS."}, status=400)
         try:
-            sender = BankAccount.objects.select_for_update().get(
+            sender = BankAccount.objects.get(
                 id=data.get("from_account_id"), owner=request.user, status="active"
             )
         except BankAccount.DoesNotExist:
             return Response(
                 {"detail": "Choose one of your active accounts."}, status=400
             )
-        pin = data.get("transaction_pin", "")
-        if not check_password(str(pin), request.user.profile.transaction_pin):
-            return Response({"detail": "Transaction PIN is incorrect."}, status=403)
         target_id = data.get("to_account_id")
         beneficiary_id = data.get("beneficiary_id")
         target_number = data.get("account_number")
@@ -519,6 +719,33 @@ class TransferView(APIView):
             return Response(
                 {"detail": "Add this customer as a beneficiary before transferring."},
                 status=403,
+            )
+        locked_accounts = {
+            account.pk: account
+            for account in BankAccount.objects.select_for_update()
+            .filter(pk__in=[sender.pk, receiver.pk])
+            .order_by("pk")
+        }
+        sender = locked_accounts.get(sender.pk)
+        receiver = locked_accounts.get(receiver.pk)
+        if (
+            not sender
+            or not receiver
+            or sender.owner_id != request.user.id
+            or sender.status != BankAccount.Status.ACTIVE
+            or receiver.status != BankAccount.Status.ACTIVE
+        ):
+            return Response(
+                {"detail": "The source or destination account is no longer active."},
+                status=400,
+            )
+        existing = Transaction.objects.filter(
+            idempotency_key=key, initiated_by=request.user
+        ).first()
+        if existing:
+            return Response(
+                TransactionSerializer(existing, context={"request": request}).data,
+                status=200,
             )
         if amount > Decimal(os.getenv("TRANSFER_LIMIT", "100000.00")):
             tx = record_failed_transaction(
@@ -568,23 +795,51 @@ class TransferView(APIView):
                 },
                 status=400,
             )
-        sender.balance -= amount
-        receiver.balance += amount
-        sender.save(update_fields=["balance"])
-        receiver.save(update_fields=["balance"])
-        try:
-            tx = Transaction.objects.create(
-                sender=sender,
-                receiver=receiver,
-                initiated_by=request.user,
-                kind="transfer",
-                amount=amount,
-                description=str(data.get("remarks", "Money transfer"))[:180],
-                idempotency_key=key,
-                channel=method,
+        debited = BankAccount.objects.filter(
+            pk=sender.pk,
+            owner=request.user,
+            status=BankAccount.Status.ACTIVE,
+            balance__gte=amount + sender.minimum_balance,
+        ).update(balance=F("balance") - amount)
+        if not debited:
+            sender.refresh_from_db()
+            reason = (
+                "Insufficient available balance"
+                if sender.balance < amount
+                else "Minimum balance requirement would be breached"
             )
-        except Exception:
-            raise
+            tx = record_failed_transaction(
+                request,
+                "transfer",
+                amount,
+                sender=sender,
+                key=key,
+                reason=reason,
+            )
+            return Response(
+                {"detail": reason + ".", "reference": tx.reference}, status=400
+            )
+        credited = BankAccount.objects.filter(
+            pk=receiver.pk, status=BankAccount.Status.ACTIVE
+        ).update(balance=F("balance") + amount)
+        if not credited:
+            raise ValidationError(
+                {
+                    "detail": "The destination account became inactive; transfer rolled back."
+                }
+            )
+        sender.refresh_from_db()
+        receiver.refresh_from_db()
+        tx = Transaction.objects.create(
+            sender=sender,
+            receiver=receiver,
+            initiated_by=request.user,
+            kind="transfer",
+            amount=amount,
+            description=str(data.get("remarks", "Money transfer"))[:180],
+            idempotency_key=key,
+            channel=method,
+        )
         TransactionLedger.objects.bulk_create(
             [
                 TransactionLedger(
@@ -645,6 +900,9 @@ class CashActionView(APIView):
                 },
                 status=400,
             )
+        pin_error = verify_transaction_pin(request.user, data.get("transaction_pin"))
+        if pin_error:
+            return pin_error
         existing = Transaction.objects.filter(
             idempotency_key=key, initiated_by=request.user
         ).first()
@@ -674,10 +932,38 @@ class CashActionView(APIView):
             return Response(
                 {"detail": "Choose one of your active accounts."}, status=400
             )
-        if not check_password(
-            str(data.get("transaction_pin", "")), request.user.profile.transaction_pin
-        ):
-            return Response({"detail": "Transaction PIN is incorrect."}, status=403)
+        channel = str(data.get("channel", "cash")).lower()
+        allowed_channels = (
+            {"cash", "bank", "upi"} if kind == "deposit" else {"cash", "atm"}
+        )
+        if channel not in allowed_channels:
+            return Response(
+                {"detail": "Choose a supported simulated cash channel."}, status=400
+            )
+        if kind == "withdrawal":
+            daily_limit = Decimal(os.getenv("DAILY_WITHDRAWAL_LIMIT", "50000.00"))
+            already_withdrawn = Transaction.objects.filter(
+                sender=account,
+                kind="withdrawal",
+                status="completed",
+                created_at__date=timezone.localdate(),
+            ).aggregate(v=Sum("amount"))["v"] or Decimal("0")
+            if already_withdrawn + amount > daily_limit:
+                tx = record_failed_transaction(
+                    request,
+                    kind,
+                    amount,
+                    sender=account,
+                    key=key,
+                    reason="Daily withdrawal limit exceeded",
+                )
+                return Response(
+                    {
+                        "detail": "This withdrawal exceeds the daily demo limit.",
+                        "reference": tx.reference,
+                    },
+                    status=400,
+                )
         if kind == "withdrawal" and account.balance < amount:
             tx = record_failed_transaction(
                 request,
@@ -710,8 +996,38 @@ class CashActionView(APIView):
                 },
                 status=400,
             )
-        account.balance += amount if kind == "deposit" else -amount
-        account.save(update_fields=["balance"])
+        if kind == "withdrawal":
+            changed = BankAccount.objects.filter(
+                pk=account.pk,
+                owner=request.user,
+                status=BankAccount.Status.ACTIVE,
+                balance__gte=amount + account.minimum_balance,
+            ).update(balance=F("balance") - amount)
+            if not changed:
+                account.refresh_from_db()
+                reason = (
+                    "Insufficient available balance"
+                    if account.balance < amount
+                    else "Minimum balance requirement would be breached"
+                )
+                tx = record_failed_transaction(
+                    request,
+                    kind,
+                    amount,
+                    sender=account,
+                    key=key,
+                    reason=reason,
+                )
+                return Response(
+                    {"detail": reason + ".", "reference": tx.reference}, status=400
+                )
+        else:
+            changed = BankAccount.objects.filter(
+                pk=account.pk, owner=request.user, status=BankAccount.Status.ACTIVE
+            ).update(balance=F("balance") + amount)
+            if not changed:
+                return Response({"detail": "Account is no longer active."}, status=400)
+        account.refresh_from_db()
         tx = Transaction.objects.create(
             sender=account if kind == "withdrawal" else None,
             receiver=account if kind == "deposit" else None,
@@ -719,7 +1035,8 @@ class CashActionView(APIView):
             kind=kind,
             amount=amount,
             idempotency_key=key,
-            description=f"Simulated {data.get('channel','cash')} {kind}",
+            description=f"Simulated {channel} {kind}",
+            channel=channel,
         )
         TransactionLedger.objects.create(
             transaction=tx,
@@ -983,6 +1300,7 @@ class CardViewSet(viewsets.ReadOnlyModelViewSet):
         return Response(self.get_serializer(card).data, status=201)
 
     @action(detail=True, methods=["post"])
+    @transaction.atomic
     def set_limit(self, request, pk=None):
         card = self.get_object()
         try:
@@ -994,11 +1312,11 @@ class CardViewSet(viewsets.ReadOnlyModelViewSet):
                 {"detail": "Choose a demo limit between ₹1,000 and ₹2,00,000."},
                 status=400,
             )
-        if not check_password(
-            str(request.data.get("transaction_pin", "")),
-            request.user.profile.transaction_pin,
-        ):
-            return Response({"detail": "Transaction PIN is incorrect."}, status=403)
+        pin_error = verify_transaction_pin(
+            request.user, request.data.get("transaction_pin")
+        )
+        if pin_error:
+            return pin_error
         card.daily_limit = limit
         card.save(update_fields=["daily_limit"])
         audit(request, "card.limit_changed", card, {"daily_limit": str(limit)})
@@ -1032,13 +1350,89 @@ class DashboardView(APIView):
         txs = Transaction.objects.filter(
             Q(sender__owner=request.user) | Q(receiver__owner=request.user),
             created_at__gte=start,
+            status="completed",
         ).distinct()
         monthly_income = txs.filter(receiver__owner=request.user).exclude(
             kind="transfer", sender__owner=request.user
         ).aggregate(v=Sum("amount"))["v"] or Decimal("0")
-        monthly_expenses = txs.filter(sender__owner=request.user).aggregate(
-            v=Sum("amount")
-        )["v"] or Decimal("0")
+        monthly_expenses = txs.filter(sender__owner=request.user).exclude(
+            kind="transfer", receiver__owner=request.user
+        ).aggregate(v=Sum("amount"))["v"] or Decimal("0")
+        owned = Transaction.objects.filter(
+            Q(sender__owner=request.user) | Q(receiver__owner=request.user)
+        ).distinct()
+        completed = owned.filter(status="completed")
+        totals = {
+            "total_deposits": completed.filter(
+                kind="deposit", receiver__owner=request.user
+            ).aggregate(v=Sum("amount"))["v"]
+            or Decimal("0"),
+            "total_withdrawals": completed.filter(
+                kind="withdrawal", sender__owner=request.user
+            ).aggregate(v=Sum("amount"))["v"]
+            or Decimal("0"),
+            "total_transfers_sent": completed.filter(
+                kind="transfer", sender__owner=request.user
+            )
+            .exclude(receiver__owner=request.user)
+            .aggregate(v=Sum("amount"))["v"]
+            or Decimal("0"),
+            "total_transfers_received": completed.filter(
+                kind="transfer", receiver__owner=request.user
+            )
+            .exclude(sender__owner=request.user)
+            .aggregate(v=Sum("amount"))["v"]
+            or Decimal("0"),
+        }
+        monthly_totals = {
+            "monthly_deposits": txs.filter(
+                status="completed", kind="deposit", receiver__owner=request.user
+            ).aggregate(v=Sum("amount"))["v"]
+            or Decimal("0"),
+            "monthly_withdrawals": txs.filter(
+                status="completed", kind="withdrawal", sender__owner=request.user
+            ).aggregate(v=Sum("amount"))["v"]
+            or Decimal("0"),
+            "monthly_transfers_sent": txs.filter(
+                status="completed", kind="transfer", sender__owner=request.user
+            )
+            .exclude(receiver__owner=request.user)
+            .aggregate(v=Sum("amount"))["v"]
+            or Decimal("0"),
+        }
+        today = timezone.localdate()
+        week_start = today - timedelta(days=6)
+        grouped_cashflow = (
+            TransactionLedger.objects.filter(
+                account__owner=request.user,
+                transaction__status="completed",
+                transaction__created_at__date__gte=week_start,
+                transaction__created_at__date__lte=today,
+            )
+            .annotate(day=TruncDate("transaction__created_at"))
+            .values("day", "direction")
+            .annotate(amount=Sum("amount"))
+        )
+        cashflow_by_day = {}
+        for row in grouped_cashflow:
+            entry = cashflow_by_day.setdefault(
+                row["day"], {"incoming": Decimal("0"), "outgoing": Decimal("0")}
+            )
+            entry["incoming" if row["direction"] == "credit" else "outgoing"] = row[
+                "amount"
+            ]
+        weekly_cashflow = [
+            {
+                "date": week_start + timedelta(days=offset),
+                "incoming": cashflow_by_day.get(
+                    week_start + timedelta(days=offset), {}
+                ).get("incoming", Decimal("0")),
+                "outgoing": cashflow_by_day.get(
+                    week_start + timedelta(days=offset), {}
+                ).get("outgoing", Decimal("0")),
+            }
+            for offset in range(7)
+        ]
         recent = (
             Transaction.objects.filter(
                 Q(sender__owner=request.user) | Q(receiver__owner=request.user)
@@ -1048,9 +1442,7 @@ class DashboardView(APIView):
         )
         return Response(
             {
-                "customer_name": request.user.first_name
-                or request.user.get_full_name()
-                or request.user.email,
+                "customer_name": request.user.get_full_name() or request.user.email,
                 "total_balance": sum((a.balance for a in accounts), Decimal("0")),
                 "savings_balance": accounts.filter(account_type="savings").aggregate(
                     v=Sum("balance")
@@ -1062,6 +1454,10 @@ class DashboardView(APIView):
                 or Decimal("0"),
                 "monthly_income": monthly_income,
                 "monthly_expenses": monthly_expenses,
+                "customer_id": request.user.pk,
+                **totals,
+                **monthly_totals,
+                "weekly_cashflow": weekly_cashflow,
                 "accounts": AccountSerializer(accounts, many=True).data,
                 "recent_transactions": TransactionSerializer(
                     recent, many=True, context={"request": request}
@@ -1078,14 +1474,72 @@ class DashboardView(APIView):
 
 class StatementView(APIView):
     def get(self, request):
-        qs = (
-            Transaction.objects.filter(
-                Q(sender__owner=request.user) | Q(receiver__owner=request.user)
+        p = request.query_params
+        start_date = parse_date(p.get("from", "")) if p.get("from") else None
+        end_date = parse_date(p.get("to", "")) if p.get("to") else None
+        if p.get("from") and not start_date:
+            raise ValidationError({"from": "Enter a valid date (YYYY-MM-DD)."})
+        if p.get("to") and not end_date:
+            raise ValidationError({"to": "Enter a valid date (YYYY-MM-DD)."})
+        if start_date and end_date and start_date > end_date:
+            raise ValidationError({"to": "End date must not precede start date."})
+
+        accounts = BankAccount.objects.filter(owner=request.user)
+        if p.get("account_id"):
+            try:
+                account_id = int(p["account_id"])
+            except (TypeError, ValueError):
+                raise ValidationError({"account_id": "Choose a valid account."})
+            account = accounts.filter(pk=account_id).first()
+            if not account:
+                raise NotFound("Account not found.")
+            accounts = accounts.filter(pk=account.pk)
+
+        ledger = TransactionLedger.objects.filter(
+            account__in=accounts, transaction__status="completed"
+        )
+
+        def ledger_net(entries):
+            totals = entries.aggregate(
+                credits=Sum("amount", filter=Q(direction="credit")),
+                debits=Sum("amount", filter=Q(direction="debit")),
             )
+            return (totals["credits"] or Decimal("0")) - (
+                totals["debits"] or Decimal("0")
+            )
+
+        current_balance = sum(accounts.values_list("balance", flat=True), Decimal("0"))
+        full_net = ledger_net(ledger)
+        opening_entries = (
+            ledger.filter(transaction__created_at__date__lt=start_date)
+            if start_date
+            else ledger.none()
+        )
+        opening_balance = current_balance - full_net + ledger_net(opening_entries)
+        period_entries = ledger
+        if start_date:
+            period_entries = period_entries.filter(
+                transaction__created_at__date__gte=start_date
+            )
+        if end_date:
+            period_entries = period_entries.filter(
+                transaction__created_at__date__lte=end_date
+            )
+        closing_balance = opening_balance + ledger_net(period_entries)
+
+        tx_filter = Q(sender__owner=request.user) | Q(receiver__owner=request.user)
+        if p.get("account_id"):
+            tx_filter = Q(sender_id=account.pk) | Q(receiver_id=account.pk)
+        qs = (
+            Transaction.objects.filter(tx_filter)
             .select_related("sender", "receiver")
             .distinct()
             .order_by("created_at")
         )
+        if start_date:
+            qs = qs.filter(created_at__date__gte=start_date)
+        if end_date:
+            qs = qs.filter(created_at__date__lte=end_date)
         if request.query_params.get("output") == "pdf":
             from reportlab.lib.pagesizes import A4
             from reportlab.pdfgen import canvas
@@ -1106,7 +1560,14 @@ class StatementView(APIView):
             pdf.drawString(
                 42, y, "Simulated activity only · No real funds or payment processing"
             )
-            y -= 25
+            y -= 15
+            period_label = f"Period: {start_date or 'All time'} to {end_date or timezone.localdate()}"
+            pdf.drawString(42, y, period_label)
+            y -= 13
+            pdf.drawString(42, y, f"Opening balance: INR {opening_balance:,.2f}")
+            y -= 13
+            pdf.drawString(42, y, f"Closing balance: INR {closing_balance:,.2f}")
+            y -= 24
             pdf.setFont("Helvetica-Bold", 8)
             pdf.drawString(42, y, "DATE / REFERENCE")
             pdf.drawString(195, y, "TYPE / DESCRIPTION")
@@ -1159,6 +1620,18 @@ class StatementView(APIView):
                 "Description",
             ]
         )
+        w.writerow(
+            [
+                "",
+                start_date or "",
+                "balance",
+                "",
+                "",
+                "",
+                opening_balance,
+                "Opening balance",
+            ]
+        )
         for x in qs:
             w.writerow(
                 [
@@ -1172,6 +1645,18 @@ class StatementView(APIView):
                     x.description,
                 ]
             )
+        w.writerow(
+            [
+                "",
+                end_date or timezone.localdate(),
+                "balance",
+                "",
+                "",
+                "",
+                closing_balance,
+                "Closing balance",
+            ]
+        )
         return response
 
 
@@ -1181,8 +1666,11 @@ class AdminOverviewView(APIView):
     def get(self, request):
         return Response(
             {
-                "customers": User.objects.filter(is_staff=False).count(),
+                "customers": User.objects.filter(
+                    is_staff=False, is_superuser=False
+                ).count(),
                 "accounts": BankAccount.objects.count(),
+                "active_accounts": BankAccount.objects.filter(status="active").count(),
                 "deposits": Transaction.objects.filter(
                     kind="deposit", status="completed"
                 ).aggregate(v=Sum("amount"))["v"]
@@ -1192,6 +1680,13 @@ class AdminOverviewView(APIView):
                 ).aggregate(v=Sum("amount"))["v"]
                 or 0,
                 "transactions": Transaction.objects.count(),
+                "transfers": Transaction.objects.filter(
+                    kind="transfer", status="completed"
+                ).count(),
+                "transaction_volume": Transaction.objects.filter(
+                    status="completed"
+                ).aggregate(v=Sum("amount"))["v"]
+                or 0,
                 "pending_loans": LoanApplication.objects.filter(
                     status="pending"
                 ).count(),

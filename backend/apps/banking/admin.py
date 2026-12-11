@@ -19,7 +19,8 @@ from .models import (
 class CustomerProfileAdmin(admin.ModelAdmin):
     list_display = ("user", "phone", "email_verified")
     search_fields = ("user__email", "user__first_name", "user__last_name", "phone")
-    readonly_fields = ("created_at", "transaction_pin")
+    readonly_fields = ("created_at",)
+    exclude = ("transaction_pin", "pin_failed_attempts", "pin_locked_until")
 
 
 @admin.register(BankAccount)

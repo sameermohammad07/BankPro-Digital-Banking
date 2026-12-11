@@ -30,7 +30,10 @@ class RegisterSerializer(serializers.ModelSerializer):
     pan_number = serializers.CharField(
         write_only=True, required=False, allow_blank=True, max_length=10
     )
-    transaction_pin = serializers.CharField(write_only=True, min_length=4, max_length=6)
+    transaction_pin = serializers.CharField(write_only=True, min_length=6, max_length=6)
+    confirm_transaction_pin = serializers.CharField(
+        write_only=True, min_length=6, max_length=6
+    )
 
     class Meta:
         model = User
@@ -46,6 +49,7 @@ class RegisterSerializer(serializers.ModelSerializer):
             "gender",
             "pan_number",
             "transaction_pin",
+            "confirm_transaction_pin",
         ]
 
     def validate_email(self, value):
@@ -62,9 +66,17 @@ class RegisterSerializer(serializers.ModelSerializer):
                 {"confirm_password": "Passwords do not match."}
             )
         pin = attrs["transaction_pin"]
-        if not pin.isdigit():
+        if not pin.isascii() or not pin.isdigit():
             raise serializers.ValidationError(
                 {"transaction_pin": "PIN must contain digits only."}
+            )
+        if pin != attrs["confirm_transaction_pin"]:
+            raise serializers.ValidationError(
+                {"confirm_transaction_pin": "Transaction PINs do not match."}
+            )
+        if pin == attrs["password"]:
+            raise serializers.ValidationError(
+                {"transaction_pin": "Transaction PIN must differ from your password."}
             )
         pan = attrs.get("pan_number", "").upper()
         if pan and (
@@ -78,6 +90,7 @@ class RegisterSerializer(serializers.ModelSerializer):
 
     def create(self, attrs):
         pin = attrs.pop("transaction_pin")
+        attrs.pop("confirm_transaction_pin")
         phone = attrs.pop("phone", "")
         address = attrs.pop("address", "")
         dob = attrs.pop("date_of_birth", None)
@@ -173,7 +186,9 @@ class AccountSerializer(serializers.ModelSerializer):
 
 
 class BeneficiarySerializer(serializers.ModelSerializer):
-    account_number = serializers.CharField(write_only=True)
+    account_number = serializers.RegexField(
+        regex=r"^\d{12,14}$", write_only=True, trim_whitespace=True
+    )
     name = serializers.CharField(source="account.owner.get_full_name", read_only=True)
     masked_account = serializers.SerializerMethodField()
 
@@ -206,7 +221,10 @@ class BeneficiarySerializer(serializers.ModelSerializer):
             raise serializers.ValidationError(
                 {"account_number": "Choose another customer’s account."}
             )
-        return Beneficiary.objects.create(owner=request.user, account=target, **attrs)
+        beneficiary, _ = Beneficiary.objects.get_or_create(
+            owner=request.user, account=target, defaults=attrs
+        )
+        return beneficiary
 
 
 class TransactionSerializer(serializers.ModelSerializer):
